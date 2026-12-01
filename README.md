@@ -30,7 +30,7 @@
     <td width="33%" valign="top">
       <img src="docs/icons/volume.svg" width="28" alt=""><br>
       <b>Volume de cada app</b><br>
-      Todo app que abriu o som aparece com o ícone e o nome dele. Arraste, ou use a <b>roda do mouse</b> em cima da linha (2% por clique). O Chrome com várias abas vira uma linha só.
+      Todo app que abriu o som aparece com o ícone e o nome dele. Arraste, ou use a <b>roda do mouse</b> em cima da barrinha (2% por clique). O Chrome com várias abas vira uma linha só. Quando os apps tocam em mais de uma saída, eles se separam por saída, em grupos que abrem e fecham.
     </td>
     <td width="33%" valign="top">
       <img src="docs/icons/tocando.svg" width="28" alt=""><br>
@@ -184,7 +184,7 @@ Na primeira vez o `cargo` baixa e compila as dependências (uns 3 minutos). O ex
 | **Clique** no mascote da bandeja | abre ou fecha o painel |
 | **Botão direito** no mascote | abrir, mixer do Windows, iniciar com o Windows, sair |
 | **Arrastar** um slider | muda o volume (e tira do mudo) |
-| **Roda do mouse** numa linha | ±2% |
+| **Roda do mouse** em cima da barrinha | ±2% (rolando a lista, ela continua rolando) |
 | Botão do **alto-falante** | mudo do app (ou de tudo, no volume geral) |
 | Botão da **saída** (ao lado do volume geral) | escolhe onde o som toca |
 | Iconezinho de **saída** numa linha (aparece ao passar o mouse) | escolhe onde **só aquele app** toca, ou volta a seguir a padrão |

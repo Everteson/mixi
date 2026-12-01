@@ -276,6 +276,28 @@ pub struct AppInfo {
     /// id da saída onde ele está tocando de fato (pode ser outra mesmo sem `route`:
     /// alguns apps, como o Discord, escolhem a saída sozinhos).
     pub playing_on: String,
+    /// Volume do app em cada saída onde ele tem sessão (como no mixer do Windows).
+    pub outputs: Vec<AppOut>,
+}
+
+#[derive(Serialize, Clone)]
+pub struct AppOut {
+    pub device: String,
+    pub volume: f32,
+    pub muted: bool,
+    pub peak: f32,
+}
+
+/// Uma saída que tem apps agora, com o volume dela.
+#[derive(Serialize)]
+pub struct OutState {
+    pub id: String,
+    pub name: String,
+    pub kind: &'static str,
+    pub default: bool,
+    pub volume: f32,
+    pub muted: bool,
+    pub peak: f32,
 }
 
 #[derive(Serialize, Clone)]
@@ -296,6 +318,8 @@ pub struct MixerState {
     pub master_muted: bool,
     pub master_peak: f32,
     pub apps: Vec<AppInfo>,
+    /// Saídas com apps (a padrão primeiro), pra agrupar os apps por saída.
+    pub outputs: Vec<OutState>,
 }
 
 struct Session {
@@ -872,44 +896,85 @@ pub fn get_state() -> R<MixerState> {
         let route_for = |pid: u32| cached_route(pid);
         for s in sessions()? {
             let peak = s.meter.as_ref().and_then(|m| m.GetPeakValue().ok()).unwrap_or(0.0);
-            if let Some(&i) = index.get(&s.key) {
-                let a = &mut apps[i];
-                a.peak = a.peak.max(peak);
-                if s.active && !active_seen.contains(&s.key) {
-                    a.playing_on = s.device.clone();
-                    active_seen.push(s.key.clone());
+            let volume = s.volume.GetMasterVolume().unwrap_or(1.0);
+            let muted = s.volume.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+            let i = match index.get(&s.key) {
+                Some(&i) => {
+                    let a = &mut apps[i];
+                    a.peak = a.peak.max(peak);
+                    if s.active && !active_seen.contains(&s.key) {
+                        a.playing_on = s.device.clone();
+                        active_seen.push(s.key.clone());
+                    }
+                    i
                 }
-                continue;
-            }
-            if s.active {
-                active_seen.push(s.key.clone());
-            }
-            let (name, icon) = match &s.exe {
-                Some(p) => exe_meta(p),
-                None => ("Sons do sistema".to_string(), None),
+                None => {
+                    if s.active {
+                        active_seen.push(s.key.clone());
+                    }
+                    let (name, icon) = match &s.exe {
+                        Some(p) => exe_meta(p),
+                        None => ("Sons do sistema".to_string(), None),
+                    };
+                    index.insert(s.key.clone(), apps.len());
+                    apps.push(AppInfo {
+                        key: s.key.clone(),
+                        name,
+                        icon,
+                        volume,
+                        muted,
+                        peak,
+                        system: s.system,
+                        route: if s.pid != 0 { route_for(s.pid) } else { None },
+                        playing_on: s.device.clone(),
+                        outputs: Vec::new(),
+                    });
+                    apps.len() - 1
+                }
             };
-            index.insert(s.key.clone(), apps.len());
-            apps.push(AppInfo {
-                key: s.key.clone(),
-                name,
-                icon,
-                volume: s.volume.GetMasterVolume().unwrap_or(1.0),
-                muted: s.volume.GetMute().map(|b| b.as_bool()).unwrap_or(false),
-                peak,
-                system: s.system,
-                route: if s.pid != 0 { route_for(s.pid) } else { None },
-                playing_on: s.device.clone(),
-            });
+            // Várias sessões do mesmo app na mesma saída (abas, janelas) viram uma linha só.
+            let outs = &mut apps[i].outputs;
+            match outs.iter_mut().find(|o| o.device == s.device) {
+                Some(o) => o.peak = o.peak.max(peak),
+                None => outs.push(AppOut { device: s.device.clone(), volume, muted, peak }),
+            }
         }
         apps.sort_by(|a, b| a.system.cmp(&b.system).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
 
-        Ok(MixerState { mic: mic_state(), device: device_name(&dev), device_id: device_id(&dev).unwrap_or_default(), device_kind: device_kind(&dev), master, master_muted, master_peak, apps })
+        let default_id = device_id(&dev).unwrap_or_default();
+        let device = device_name(&dev);
+        let kind = device_kind(&dev);
+        let mut outputs = vec![OutState {
+            id: default_id.clone(),
+            name: device.clone(),
+            kind,
+            default: true,
+            volume: master,
+            muted: master_muted,
+            peak: master_peak,
+        }];
+        let mut ids: Vec<String> = Vec::new();
+        for a in &apps {
+            for o in &a.outputs {
+                if o.device != default_id && !ids.contains(&o.device) {
+                    ids.push(o.device.clone());
+                }
+            }
+        }
+        for id in ids {
+            if let Some(o) = output_state(&id) {
+                outputs.push(o);
+            }
+        }
+
+        Ok(MixerState { mic: mic_state(), device, device_id: default_id, device_kind: kind, master, master_muted, master_peak, apps, outputs })
     }
 }
 
-pub fn set_app_volume(key: &str, volume: f32) -> R<()> {
+/// `device`: só a sessão do app nessa saída; None = em todas.
+pub fn set_app_volume(key: &str, volume: f32, device: Option<&str>) -> R<()> {
     let v = volume.clamp(0.0, 1.0);
-    for s in sessions()?.into_iter().filter(|s| s.key == key) {
+    for s in sessions()?.into_iter().filter(|s| s.key == key && device.map_or(true, |d| s.device == d)) {
         unsafe {
             s.volume.SetMasterVolume(v, std::ptr::null()).map_err(err)?;
         }
@@ -917,13 +982,65 @@ pub fn set_app_volume(key: &str, volume: f32) -> R<()> {
     Ok(())
 }
 
-pub fn set_app_mute(key: &str, muted: bool) -> R<()> {
-    for s in sessions()?.into_iter().filter(|s| s.key == key) {
+pub fn set_app_mute(key: &str, muted: bool, device: Option<&str>) -> R<()> {
+    for s in sessions()?.into_iter().filter(|s| s.key == key && device.map_or(true, |d| s.device == d)) {
         unsafe {
             s.volume.SetMute(muted, std::ptr::null()).map_err(err)?;
         }
     }
     Ok(())
+}
+
+// ---------- volume de uma saída qualquer (não só a padrão) ----------
+
+/// Nome e tipo de cada saída: ler o "property store" a cada 150 ms seria desperdício.
+static DEVICE_META: LazyLock<Mutex<HashMap<String, (String, &'static str)>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn device_by_id(id: &str) -> R<IMMDevice> {
+    let w = wide(id);
+    unsafe { enumerator()?.GetDevice(PCWSTR(w.as_ptr())).map_err(err) }
+}
+
+fn output_state(id: &str) -> Option<OutState> {
+    let dev = device_by_id(id).ok()?;
+    let (name, kind) = DEVICE_META
+        .lock()
+        .unwrap()
+        .entry(id.to_string())
+        .or_insert_with(|| (device_name(&dev), device_kind(&dev)))
+        .clone();
+    unsafe {
+        let ep: IAudioEndpointVolume = dev.Activate(CLSCTX_ALL, None).ok()?;
+        Some(OutState {
+            id: id.to_string(),
+            name,
+            kind,
+            default: false,
+            volume: ep.GetMasterVolumeLevelScalar().ok()?,
+            muted: ep.GetMute().map(|b| b.as_bool()).unwrap_or(false),
+            peak: dev
+                .Activate::<IAudioMeterInformation>(CLSCTX_ALL, None)
+                .and_then(|m| m.GetPeakValue())
+                .unwrap_or(0.0),
+        })
+    }
+}
+
+pub fn set_output_volume(id: &str, volume: f32) -> R<()> {
+    let dev = device_by_id(id)?;
+    unsafe {
+        let ep: IAudioEndpointVolume = dev.Activate(CLSCTX_ALL, None).map_err(err)?;
+        ep.SetMasterVolumeLevelScalar(volume.clamp(0.0, 1.0), std::ptr::null()).map_err(err)
+    }
+}
+
+pub fn set_output_mute(id: &str, muted: bool) -> R<()> {
+    let dev = device_by_id(id)?;
+    unsafe {
+        let ep: IAudioEndpointVolume = dev.Activate(CLSCTX_ALL, None).map_err(err)?;
+        ep.SetMute(muted, std::ptr::null()).map_err(err)
+    }
 }
 
 pub fn set_master_volume(volume: f32) -> R<()> {

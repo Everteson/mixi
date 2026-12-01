@@ -98,7 +98,9 @@ let activeMode = localStorage.getItem('mixi.mode');
 let pinned = false;
 let pollTimer = null;
 let polling = false;
-const rows = new Map();        // key -> elementos da linha
+const rows = new Map();        // 'key@saída' -> elementos da linha
+const groups = new Map();      // id da saída -> cabeçalho do grupo
+let layoutSig = '';            // muda quando entram/saem linhas ou grupos
 const holding = new Map();     // key -> até quando ignorar o valor vindo do Rust (usuário mexendo)
 
 /* ================= utilidades ================= */
@@ -280,9 +282,22 @@ function paintMaster(v, muted) {
 /* ================= linhas dos apps ================= */
 const sendApp = new Map(); // key -> sender
 
-function senderFor(key) {
-  if (!sendApp.has(key)) sendApp.set(key, latestSender((v) => invoke('set_app_volume', { key, volume: v })));
-  return sendApp.get(key);
+function senderFor(key, device) {
+  const id = key + '@' + device;
+  if (!sendApp.has(id)) sendApp.set(id, latestSender((v) => invoke('set_app_volume', { key, volume: v, device })));
+  return sendApp.get(id);
+}
+
+// Na lista de apps a rodinha rola primeiro: só ajusta o volume com o mouse em cima da
+// barrinha e se a lista não estiver rolando (senão a barra que passa por baixo do mouse
+// "rouba" a rolagem). Parou de rolar por um instante e a barrinha volta a aceitar a rodinha.
+const SCROLL_LATCH_MS = 700;
+let lastListWheel = 0;
+els.apps.addEventListener('wheel', (e) => { if (!e.defaultPrevented) lastListWheel = Date.now(); }, { passive: true });
+
+function nudgeInList(e, slider) {
+  if (Date.now() - lastListWheel < SCROLL_LATCH_MS) return; // continua rolando a lista
+  nudge(e, slider);
 }
 
 function nudge(e, slider) {
@@ -292,7 +307,15 @@ function nudge(e, slider) {
   slider.dispatchEvent(new Event('input'));
 }
 
-function createRow(app) {
+// O app e o volume dele naquela saída, lidos do estado mais recente.
+function lookup(key, device) {
+  const app = mixer && mixer.apps.find((a) => a.key === key);
+  const out = app && (app.outputs || []).find((o) => o.device === device);
+  return app && out ? { app, out } : null;
+}
+
+function createRow(app, device) {
+  const id = app.key + '@' + device;
   const row = document.createElement('div');
   row.className = 'row';
   const tile = app.icon
@@ -322,48 +345,155 @@ function createRow(app) {
 
   r.route.addEventListener('click', (e) => {
     e.stopPropagation();
-    const cur = mixer && mixer.apps.find((a) => a.key === app.key);
-    if (cur) openRouteMenu(cur, row);
+    const cur = lookup(app.key, device);
+    if (cur) openRouteMenu(cur.app, row);
   });
 
   r.slider.addEventListener('input', () => {
     const v = r.slider.value / 100;
-    hold(app.key);
-    const cur = mixer && mixer.apps.find((a) => a.key === app.key);
+    hold(id);
+    const cur = lookup(app.key, device);
     if (cur) {
-      cur.volume = v;
-      if (cur.muted) { cur.muted = false; invoke('set_app_mute', { key: app.key, muted: false }); }
-      paintRow(r, cur);
+      cur.out.volume = v;
+      if (cur.out.muted) { cur.out.muted = false; invoke('set_app_mute', { key: app.key, muted: false, device }); }
+      paintRow(r, cur.app, cur.out);
     }
-    senderFor(app.key)(v);
+    senderFor(app.key, device)(v);
     setMode(null);
   });
-  row.addEventListener('wheel', (e) => nudge(e, r.slider), { passive: false });
+  r.slider.addEventListener('wheel', (e) => nudgeInList(e, r.slider), { passive: false });
 
   r.mute.addEventListener('click', () => {
-    const cur = mixer && mixer.apps.find((a) => a.key === app.key);
+    const cur = lookup(app.key, device);
     if (!cur) return;
-    cur.muted = !cur.muted;
-    hold(app.key);
-    paintRow(r, cur);
-    invoke('set_app_mute', { key: app.key, muted: cur.muted });
+    cur.out.muted = !cur.out.muted;
+    hold(id);
+    paintRow(r, cur.app, cur.out);
+    invoke('set_app_mute', { key: app.key, muted: cur.out.muted, device });
   });
   return r;
 }
 
-function paintRow(r, app) {
-  const v = pct(app.volume);
+function outMuted(device) {
+  const o = mixer && (mixer.outputs || []).find((x) => x.id === device);
+  return o ? o.muted : mixer.master_muted;
+}
+
+function paintRow(r, app, out) {
+  const v = pct(out.volume);
+  const deviceMuted = outMuted(out.device);
   r.slider.value = v;
   r.slider.style.setProperty('--v', v + '%');
-  r.pct.textContent = app.muted ? 'mudo' : v + '%';
-  r.el.classList.toggle('is-muted', app.muted || mixer.master_muted);
-  r.el.classList.toggle('playing', !app.muted && !mixer.master_muted && app.peak > 0.01 && app.volume > 0);
+  r.pct.textContent = out.muted ? 'mudo' : v + '%';
+  r.el.classList.toggle('is-muted', out.muted || deviceMuted);
+  r.el.classList.toggle('playing', !out.muted && !deviceMuted && out.peak > 0.01 && out.volume > 0);
   paintRoute(r, app);
-  if (r.muted !== app.muted) {
-    r.muted = app.muted;
-    r.mute.innerHTML = app.muted ? ICON_MUTED : ICON_SPEAKER;
-    r.mute.setAttribute('aria-pressed', String(app.muted));
-    r.mute.setAttribute('aria-label', (app.muted ? 'Reativar som: ' : 'Silenciar: ') + app.name);
+  if (r.muted !== out.muted) {
+    r.muted = out.muted;
+    r.mute.innerHTML = out.muted ? ICON_MUTED : ICON_SPEAKER;
+    r.mute.setAttribute('aria-pressed', String(out.muted));
+    r.mute.setAttribute('aria-label', (out.muted ? 'Reativar som: ' : 'Silenciar: ') + app.name);
+  }
+}
+
+/* ================= grupos por saída ================= */
+const ICON_CHEVRON = '<svg class="chev" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"></path></svg>';
+const collapsed = new Set(JSON.parse(localStorage.getItem('mixi.collapsed') || '[]'));
+const sendOut = new Map(); // id da saída -> sender
+
+function createGroup(o) {
+  const g = document.createElement('div');
+  g.className = 'group';
+  g.innerHTML = `
+    <div class="group-head">
+      <button class="group-toggle" aria-expanded="true">
+        <span class="g-icon"></span>
+        <span class="g-text"><span class="g-name"></span><span class="g-detail"></span></span>
+        ${ICON_CHEVRON}
+      </button>
+      <span class="pct"></span>
+      <button class="icon-btn mute g-mute" aria-pressed="false"></button>
+    </div>
+    <input class="slider g-slider" type="range" min="0" max="100">
+    <div class="group-body"></div>`;
+  const G = {
+    id: o.id,
+    el: g,
+    toggle: g.querySelector('.group-toggle'),
+    icon: g.querySelector('.g-icon'),
+    name: g.querySelector('.g-name'),
+    detail: g.querySelector('.g-detail'),
+    pct: g.querySelector('.group-head .pct'),
+    mute: g.querySelector('.g-mute'),
+    slider: g.querySelector('.g-slider'),
+    body: g.querySelector('.group-body'),
+    muted: null,
+    kind: null,
+  };
+  G.toggle.addEventListener('click', () => {
+    if (collapsed.has(G.id)) collapsed.delete(G.id); else collapsed.add(G.id);
+    localStorage.setItem('mixi.collapsed', JSON.stringify([...collapsed]));
+    paintCollapse(G);
+    fitWindow();
+  });
+  G.slider.addEventListener('input', () => {
+    const v = G.slider.value / 100;
+    hold('out@' + G.id);
+    const cur = mixer && mixer.outputs.find((x) => x.id === G.id);
+    if (cur) {
+      cur.volume = v;
+      if (cur.muted) { cur.muted = false; invoke('set_output_mute', { id: G.id, muted: false }); }
+      paintGroup(G, cur, null);
+    }
+    if (!sendOut.has(G.id)) sendOut.set(G.id, latestSender((x) => invoke('set_output_volume', { id: G.id, volume: x })));
+    sendOut.get(G.id)(v);
+  });
+  G.slider.addEventListener('wheel', (e) => nudgeInList(e, G.slider), { passive: false });
+  G.mute.addEventListener('click', () => {
+    const cur = mixer && mixer.outputs.find((x) => x.id === G.id);
+    if (!cur) return;
+    cur.muted = !cur.muted;
+    hold('out@' + G.id);
+    paintGroup(G, cur, null);
+    invoke('set_output_mute', { id: G.id, muted: cur.muted });
+  });
+  paintCollapse(G);
+  return G;
+}
+
+function paintCollapse(G) {
+  const open = !collapsed.has(G.id);
+  G.el.classList.toggle('closed', !open);
+  G.toggle.setAttribute('aria-expanded', String(open));
+  G.body.hidden = !open;
+}
+
+function paintGroup(G, o, count) {
+  const [main] = splitDeviceName(o.name);
+  if (G.name.textContent !== main) { G.name.textContent = main; G.el.title = o.name; }
+  if (count !== null) {
+    G.count = count;
+    G.detail.textContent = (o.default ? 'Saída padrão · ' : '') + (count === 1 ? '1 app' : `${count} apps`);
+  }
+  if (G.kind !== o.kind) { G.kind = o.kind; G.icon.innerHTML = DEVICE_ICONS[o.kind] || DEVICE_ICONS.other; }
+  G.el.classList.toggle('is-default', o.default);
+  // A padrão já tem o volume grandão lá em cima; aqui ela só mostra os apps.
+  G.slider.hidden = o.default;
+  G.mute.hidden = o.default;
+  G.pct.hidden = o.default;
+  if (o.default) return;
+  const v = pct(o.volume);
+  G.slider.value = v;
+  G.slider.style.setProperty('--v', v + '%');
+  G.slider.classList.toggle('is-muted', o.muted);
+  G.slider.setAttribute('aria-label', 'Volume: ' + main);
+  G.pct.textContent = o.muted ? 'mudo' : v + '%';
+  G.el.classList.toggle('is-muted', o.muted);
+  if (G.muted !== o.muted) {
+    G.muted = o.muted;
+    G.mute.innerHTML = o.muted ? ICON_MUTED : ICON_SPEAKER;
+    G.mute.setAttribute('aria-pressed', String(o.muted));
+    G.mute.setAttribute('aria-label', (o.muted ? 'Reativar ' : 'Silenciar ') + main);
   }
 }
 
@@ -432,9 +562,11 @@ async function openRouteMenu(app, row) {
 
   // abre logo abaixo da linha do app (ou acima, se não couber)
   els.routeMenu.hidden = false;
-  const top = row.offsetTop - els.apps.scrollTop + row.offsetHeight + 4;
+  const base = els.panel.getBoundingClientRect().top;
+  const box = row.getBoundingClientRect();
+  const top = box.bottom - base + 4;
   const fitsBelow = top + els.routeMenu.offsetHeight < els.panel.clientHeight - 8;
-  els.routeMenu.style.top = (fitsBelow ? top : Math.max(8, row.offsetTop - els.apps.scrollTop - els.routeMenu.offsetHeight - 4)) + 'px';
+  els.routeMenu.style.top = (fitsBelow ? top : Math.max(8, box.top - base - els.routeMenu.offsetHeight - 4)) + 'px';
 }
 
 function closeRouteMenu() {
@@ -466,9 +598,18 @@ function render(state) {
     if (isHeld('__master')) { state.master = Number(els.masterSlider.value) / 100; state.master_muted = mixer.master_muted; }
     if (isHeld('__mic') && state.mic && mixer.mic) { state.mic.volume = mixer.mic.volume; state.mic.muted = mixer.mic.muted; }
     for (const a of state.apps) {
-      if (!isHeld(a.key)) continue;
       const old = mixer.apps.find((o) => o.key === a.key);
-      if (old) { a.volume = old.volume; a.muted = old.muted; }
+      if (!old) continue;
+      for (const out of a.outputs || []) {
+        if (!isHeld(a.key + '@' + out.device)) continue;
+        const was = (old.outputs || []).find((x) => x.device === out.device);
+        if (was) { out.volume = was.volume; out.muted = was.muted; }
+      }
+    }
+    for (const o of state.outputs || []) {
+      if (!isHeld('out@' + o.id)) continue;
+      const was = (mixer.outputs || []).find((x) => x.id === o.id);
+      if (was) { o.volume = was.volume; o.muted = was.muted; }
     }
   }
   mixer = state;
@@ -482,27 +623,70 @@ function render(state) {
   }
   els.deviceBtn.setAttribute('aria-label', `Trocar saída de áudio (atual: ${state.device})`);
 
-  let changed = false;
-  const seen = new Set();
-  for (const app of state.apps) {
-    seen.add(app.key);
-    let r = rows.get(app.key);
-    if (!r) { r = createRow(app); rows.set(app.key, r); changed = true; }
-    paintRow(r, app);
-  }
-  for (const [key, r] of rows) {
-    if (!seen.has(key)) { r.el.remove(); rows.delete(key); changed = true; }
-  }
-  if (changed) {
-    // Mantém a ordem que veio do Rust.
-    els.apps.replaceChildren(...state.apps.map((a) => rows.get(a.key).el));
-    if (!state.apps.length) els.apps.innerHTML = '<div class="empty">Nenhum app usando o som agora.<br>Dá play em alguma coisa!</div>';
-    fitWindow();
-  }
+  paintApps(state);
 
   const live = state.apps.filter((a) => !a.system && !a.muted && a.peak > 0.01).length;
   els.live.textContent = state.master_muted ? 'tudo no mudo'
     : live === 0 ? 'tudo quietinho' : live === 1 ? '1 app tocando' : `${live} apps tocando`;
+}
+
+// Os apps de cada saída. Com uma saída só fica a lista simples de sempre; com mais de
+// uma, cada saída vira um grupo (como no mixer do Windows) que abre e fecha.
+function paintApps(state) {
+  const outs = state.outputs && state.outputs.length ? state.outputs
+    : [{ id: state.device_id, name: state.device, kind: state.device_kind, default: true, volume: state.master, muted: state.master_muted }];
+  const known = new Set(outs.map((o) => o.id));
+  const byOut = new Map(outs.map((o) => [o.id, []]));
+  for (const app of state.apps) {
+    const list = app.outputs && app.outputs.length ? app.outputs
+      : [{ device: outs[0].id, volume: app.volume, muted: app.muted, peak: app.peak }];
+    for (const out of list) {
+      // saída que sumiu no meio do caminho: mostra junto com a padrão
+      const dev = known.has(out.device) ? out.device : outs[0].id;
+      byOut.get(dev).push({ app, out });
+    }
+  }
+  const used = outs.filter((o) => byOut.get(o.id).length);
+  const grouped = used.length > 1;
+
+  const seen = new Set();
+  for (const o of used) {
+    for (const { app, out } of byOut.get(o.id)) {
+      const id = app.key + '@' + out.device;
+      if (seen.has(id)) continue;
+      seen.add(id);
+      let r = rows.get(id);
+      if (!r) { r = createRow(app, out.device); rows.set(id, r); }
+      paintRow(r, app, out);
+    }
+  }
+  for (const [id, r] of rows) if (!seen.has(id)) { r.el.remove(); rows.delete(id); }
+
+  if (grouped) {
+    for (const o of used) {
+      let G = groups.get(o.id);
+      if (!G) { G = createGroup(o); groups.set(o.id, G); }
+      paintGroup(G, o, new Set(byOut.get(o.id).map((x) => x.app.key)).size);
+    }
+  }
+  for (const [id, G] of groups) if (!grouped || !used.some((o) => o.id === id)) { G.el.remove(); groups.delete(id); }
+
+  const sig = (grouped ? 'g|' : 'f|') + used.map((o) => o.id + ':' + byOut.get(o.id).map((x) => x.app.key).join(',')).join('/');
+  if (sig === layoutSig) return;
+  layoutSig = sig;
+  els.apps.classList.toggle('grouped', grouped);
+  if (!state.apps.length) {
+    els.apps.innerHTML = '<div class="empty">Nenhum app usando o som agora.<br>Dá play em alguma coisa!</div>';
+  } else if (grouped) {
+    for (const o of used) {
+      const G = groups.get(o.id);
+      G.body.replaceChildren(...byOut.get(o.id).map(({ app }) => rows.get(app.key + '@' + o.id).el));
+    }
+    els.apps.replaceChildren(...used.map((o) => groups.get(o.id).el));
+  } else {
+    els.apps.replaceChildren(...byOut.get(used[0].id).map(({ app }) => rows.get(app.key + '@' + used[0].id).el));
+  }
+  fitWindow();
 }
 
 async function poll() {
@@ -1418,8 +1602,12 @@ refreshOutputs();
 loadAutomation(); // os modos precisam saber quais apps são protegidos
 loadModes();
 poll().then(fitWindow);
+// Aberto direto (sem --hidden), o Rust mostra a janela antes desta página escutar o
+// "panel-shown"; o foco da janela avisa que ela está na tela.
+function wakeUp() { setAwake(true); startPolling(); }
+window.addEventListener('focus', wakeUp);
 invoke('panel_visible')
-  .then((v) => { setAwake(v); if (v) startPolling(); })
+  .then((v) => { if (v || document.hasFocus()) wakeUp(); else setAwake(false); })
   .catch(() => startPolling());
 
 /* ================= backend de mentira (só no navegador) ================= */
@@ -1437,9 +1625,29 @@ function mockInvoke(cmd, args = {}) {
   });
   const app = s.apps.find((a) => a.key === args.key);
   switch (cmd) {
-    case 'get_state': return Promise.resolve(JSON.parse(JSON.stringify(s)));
-    case 'set_app_volume': app.volume = args.volume; break;
-    case 'set_app_mute': app.muted = args.muted; break;
+    case 'get_state': {
+      const outVol = (mockInvoke.outVol ||= { b: { volume: 0.92, muted: false }, c: { volume: 0.6, muted: false } });
+      const names = { a: ['Fones de ouvido (Bluetooth)', 'headphones'], b: ['Speakers (USB Audio Device)', 'speakers'], c: ['LG TV (NVIDIA High Definition Audio)', 'display'] };
+      for (const a of s.apps) {
+        a.outputs ||= [{ device: a.playing_on || 'a', volume: a.volume, muted: a.muted, peak: a.peak }];
+        if (a.key === 'chrome' && a.outputs.length === 1) a.outputs.push({ device: 'b', volume: 0.5, muted: false, peak: 0.1 });
+      }
+      const ids = ['a', ...new Set(s.apps.flatMap((a) => a.outputs.map((o) => o.device)).filter((d) => d !== 'a'))];
+      s.outputs = ids.map((id) => id === 'a'
+        ? { id, name: s.device, kind: s.device_kind, default: true, volume: s.master, muted: s.master_muted, peak: 0.5 }
+        : { id, name: names[id][0], kind: names[id][1], default: false, ...outVol[id], peak: 0.3 });
+      return Promise.resolve(JSON.parse(JSON.stringify(s)));
+    }
+    case 'set_output_volume': mockInvoke.outVol[args.id].volume = args.volume; break;
+    case 'set_output_mute': mockInvoke.outVol[args.id].muted = args.muted; break;
+    case 'set_app_volume':
+      for (const o of app.outputs || []) if (!args.device || o.device === args.device) o.volume = args.volume;
+      if (!args.device) app.volume = args.volume;
+      break;
+    case 'set_app_mute':
+      for (const o of app.outputs || []) if (!args.device || o.device === args.device) o.muted = args.muted;
+      if (!args.device) app.muted = args.muted;
+      break;
     case 'set_master_volume': s.master = args.volume; break;
     case 'set_master_mute': s.master_muted = args.muted; break;
     case 'get_autostart': return Promise.resolve(false);
@@ -1497,6 +1705,7 @@ function mockInvoke(cmd, args = {}) {
       const outs = { a: ['Fones de ouvido (Bluetooth)', 'headphones'], b: ['Alto-falantes (Realtek Audio)', 'speakers'], c: ['LG TV (NVIDIA High Definition Audio)', 'display'] };
       app.route = args.output ? { id: args.output, name: outs[args.output][0], kind: outs[args.output][1], connected: true } : null;
       app.playing_on = args.output || s.device_id;
+      app.outputs = null;
       break;
     }
     case 'set_output': {

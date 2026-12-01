@@ -143,7 +143,7 @@ fn duck_step(prefs: &Settings, cache: &[LiteSession], last_voice: &mut Option<In
 pub fn restore_all() {
     let saved: Vec<(String, f32)> = MANAGED.lock().unwrap().drain().map(|(k, m)| (k, m.original)).collect();
     for (key, original) in saved {
-        let _ = audio::set_app_volume(&key, original);
+        let _ = audio::set_app_volume(&key, original, None);
     }
 }
 

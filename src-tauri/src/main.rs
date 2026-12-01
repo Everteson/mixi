@@ -85,13 +85,25 @@ async fn get_state() -> Result<audio::MixerState, String> {
 }
 
 #[tauri::command]
-async fn set_app_volume(key: String, volume: f32) -> Result<(), String> {
-    audio::set_app_volume(&key, volume)
+async fn set_app_volume(key: String, volume: f32, device: Option<String>) -> Result<(), String> {
+    audio::set_app_volume(&key, volume, device.as_deref())
 }
 
 #[tauri::command]
-async fn set_app_mute(key: String, muted: bool) -> Result<(), String> {
-    audio::set_app_mute(&key, muted)
+async fn set_app_mute(key: String, muted: bool, device: Option<String>) -> Result<(), String> {
+    audio::set_app_mute(&key, muted, device.as_deref())
+}
+
+#[tauri::command]
+async fn set_output_volume(id: String, volume: f32) -> Result<(), String> {
+    audio::set_output_volume(&id, volume)
+}
+
+#[tauri::command]
+async fn set_output_mute(app: AppHandle, id: String, muted: bool) -> Result<(), String> {
+    audio::set_output_mute(&id, muted)?;
+    trayface::refresh(&app);
+    Ok(())
 }
 
 #[tauri::command]
@@ -293,7 +305,7 @@ fn main() {
             std::process::exit(2);
         };
         let v = vol / 100.0;
-        let r = if key == "geral" { audio::set_master_volume(v) } else { audio::set_app_volume(&key.to_lowercase(), v) };
+        let r = if key == "geral" { audio::set_master_volume(v) } else { audio::set_app_volume(&key.to_lowercase(), v, None) };
         if let Err(e) = r {
             eprintln!("erro: {e}");
             std::process::exit(1);
@@ -402,6 +414,8 @@ fn main() {
             set_app_mute,
             set_master_volume,
             set_master_mute,
+            set_output_volume,
+            set_output_mute,
             set_mic_volume,
             set_mic_mute,
             get_hotkeys,
