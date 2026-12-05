@@ -379,6 +379,17 @@ function outMuted(device) {
   return o ? o.muted : mixer.master_muted;
 }
 
+// O pico do som cai a zero a toda hora (pausa na fala, entre uma nota e outra, troca de
+// música). Pra "tocando" não piscar, ele vale até alguns segundos depois do último som.
+const LOUD_HOLD_MS = 2500;
+const lastLoud = new Map(); // id -> último instante com som
+
+function sounding(id, loud) {
+  const now = Date.now();
+  if (loud) lastLoud.set(id, now);
+  return now - (lastLoud.get(id) || 0) < LOUD_HOLD_MS;
+}
+
 function paintRow(r, app, out) {
   const v = pct(out.volume);
   const deviceMuted = outMuted(out.device);
@@ -386,7 +397,9 @@ function paintRow(r, app, out) {
   r.slider.style.setProperty('--v', v + '%');
   r.pct.textContent = out.muted ? 'mudo' : v + '%';
   r.el.classList.toggle('is-muted', out.muted || deviceMuted);
-  r.el.classList.toggle('playing', !out.muted && !deviceMuted && out.peak > 0.01 && out.volume > 0);
+  // mudo ou volume zero param na hora; só o silêncio "de verdade" espera
+  r.el.classList.toggle('playing', !out.muted && !deviceMuted && out.volume > 0
+    && sounding(app.key + '@' + out.device, out.peak > 0.01));
   paintRoute(r, app);
   if (r.muted !== out.muted) {
     r.muted = out.muted;
@@ -625,7 +638,7 @@ function render(state) {
 
   paintApps(state);
 
-  const live = state.apps.filter((a) => !a.system && !a.muted && a.peak > 0.01).length;
+  const live = state.apps.filter((a) => !a.system && !a.muted && sounding(a.key, a.peak > 0.01)).length;
   els.live.textContent = state.master_muted ? 'tudo no mudo'
     : live === 0 ? 'tudo quietinho' : live === 1 ? '1 app tocando' : `${live} apps tocando`;
 }
